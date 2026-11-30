@@ -1,7 +1,9 @@
 import argparse
 import os
-from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Optional, List
+import weakref
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from typing import Any, AsyncIterator, Iterator, Optional
 from dotenv import load_dotenv
 import json
 from mcp.server.fastmcp.server import FastMCP, Context
@@ -12,6 +14,19 @@ from pymilvus import (
     RRFRanker,
 )
 
+_ACTIVE_SESSION: ContextVar[Optional[Any]] = ContextVar("active_mcp_session", default=None)
+
+
+def _extract_session(ctx: Optional[Context]) -> Optional[Any]:
+    """Extract the MCP session object from a FastMCP Context if available."""
+    if ctx is None:
+        return None
+    session = getattr(ctx, "session", None)
+    if session is not None:
+        return session
+    request_ctx = getattr(ctx, "request_context", None)
+    return getattr(request_ctx, "session", None) if request_ctx is not None else None
+
 
 class MilvusConnector:
     def __init__(
@@ -19,7 +34,69 @@ class MilvusConnector:
     ):
         self.uri = uri
         self.token = token
-        self.client = MilvusClient(uri=uri, token=token, db_name=db_name)
+        self.default_db_name = db_name or "default"
+        self._active_default_db = self.default_db_name
+        self._clients: dict[str, MilvusClient] = {
+            self.default_db_name: MilvusClient(
+                uri=uri, token=token, db_name=self.default_db_name
+            )
+        }
+        self._session_dbs: weakref.WeakKeyDictionary[Any, str] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._fallback_session_dbs: dict[int, str] = {}
+
+    def _get_session_db(self, session: Optional[Any]) -> str:
+        if session is None:
+            return self._active_default_db
+        try:
+            return self._session_dbs.get(session, self.default_db_name)
+        except TypeError:
+            return self._fallback_session_dbs.get(id(session), self.default_db_name)
+
+    def _set_session_db(self, session: Optional[Any], db_name: str) -> None:
+        if session is None:
+            self._active_default_db = db_name
+            return
+        try:
+            self._session_dbs[session] = db_name
+        except TypeError:
+            self._fallback_session_dbs[id(session)] = db_name
+
+    def _get_or_create_client(self, db_name: str) -> MilvusClient:
+        if db_name not in self._clients:
+            self._clients[db_name] = MilvusClient(
+                uri=self.uri, token=self.token, db_name=db_name
+            )
+        return self._clients[db_name]
+
+    @property
+    def client(self) -> MilvusClient:
+        """Return the MilvusClient bound to the current session's active database."""
+        db_name = self._get_session_db(_ACTIVE_SESSION.get())
+        return self._get_or_create_client(db_name)
+
+    @client.setter
+    def client(self, value: MilvusClient) -> None:
+        db_name = self._get_session_db(_ACTIVE_SESSION.get())
+        self._clients[db_name] = value
+
+    @contextmanager
+    def session_context(self, ctx: Optional[Context]) -> Iterator[None]:
+        """Bind the calling MCP request's session for task-local database routing."""
+        token = _ACTIVE_SESSION.set(_extract_session(ctx))
+        try:
+            yield
+        finally:
+            _ACTIVE_SESSION.reset(token)
+
+    def close(self) -> None:
+        """Close all cached MilvusClient connections."""
+        for client in self._clients.values():
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
+        self._clients.clear()
 
     async def list_collections(self) -> list[str]:
         """List all collections in the database."""
@@ -42,6 +119,7 @@ class MilvusConnector:
         limit: int = 5,
         output_fields: Optional[list[str]] = None,
         drop_ratio: float = 0.2,
+        anns_field: str = "sparse",
     ) -> list[dict]:
         """
         Perform full text search on a collection.
@@ -52,6 +130,7 @@ class MilvusConnector:
             limit: Maximum number of results
             output_fields: Fields to return in results
             drop_ratio: Proportion of low-frequency terms to ignore (0.0-1.0)
+            anns_field: Name of the sparse/BM25 vector field to search (default: "sparse")
         """
         try:
             search_params = {"params": {"drop_ratio_search": drop_ratio}}
@@ -59,7 +138,7 @@ class MilvusConnector:
             results = self.client.search(
                 collection_name=collection_name,
                 data=[query_text],
-                anns_field="sparse",
+                anns_field=anns_field,
                 limit=limit,
                 output_fields=output_fields,
                 search_params=search_params,
@@ -211,8 +290,8 @@ class MilvusConnector:
             dense_range_filter: Optional upper bound for dense range search
         """
         try:
-            sparse_params = {"params": {"nprobe": 10}}
-            dense_params = {"params": {"drop_ratio_build": 0.2}}
+            sparse_params = {"params": {"drop_ratio_search": 0.2}}
+            dense_params = {"params": {"nprobe": 10}}
             if sparse_radius is not None:
                 sparse_params["params"]["radius"] = sparse_radius
             if sparse_range_filter is not None:
@@ -272,11 +351,10 @@ class MilvusConnector:
             primary_field_name: name of the primary field, default to "id"; for quick setup and will be ignored if field_schema is provided
             vector_field_name: name of the vector field, default to "vector"; for quick setup and will be ignored if field_schema is provided
             metric_type: metric type, default to "COSINE"; for quick setup and will be ignored if field_schema is provided
-            field_schema: List of field schema, each element is a dictionary with the following keys:
-                - name: name of the field
-                - type: type of the field
-                - dimension: dimension of the field
-                - index_type: index type
+            field_schema: List of field schema, each element is a dictionary with keys such as:
+                - field_name (or name): name of the field
+                - datatype (or type): DataType name (e.g. "INT64", "VARCHAR", "FLOAT_VECTOR")
+                - dim (or dimension): vector dimension for vector fields
             index_params: List of indexes with parameters, each element is a dictionary with the following keys:
                 - field_name: name of the field to index
                 - index_type: index type
@@ -298,8 +376,25 @@ class MilvusConnector:
 
             if field_schema is not None:
                 schema = MilvusClient.create_schema(**schema_kwargs)
-                for field_kwargs in field_schema:
-                    field_kwargs["datatype"] = getattr(DataType, field_kwargs["datatype"].upper())
+                for raw_field in field_schema:
+                    field_kwargs = dict(raw_field)
+                    if "field_name" not in field_kwargs and "name" in field_kwargs:
+                        field_kwargs["field_name"] = field_kwargs.pop("name")
+                    if "datatype" not in field_kwargs and "type" in field_kwargs:
+                        field_kwargs["datatype"] = field_kwargs.pop("type")
+                    if "dim" not in field_kwargs and "dimension" in field_kwargs:
+                        field_kwargs["dim"] = field_kwargs.pop("dimension")
+
+                    if "datatype" not in field_kwargs:
+                        raise ValueError(
+                            "Each field in field_schema must specify 'datatype' or 'type'"
+                        )
+                    raw_dtype = field_kwargs["datatype"]
+                    if isinstance(raw_dtype, str):
+                        dtype = getattr(DataType, raw_dtype.upper(), None)
+                        if dtype is None:
+                            raise ValueError(f"Unsupported field datatype: '{raw_dtype}'")
+                        field_kwargs["datatype"] = dtype
                     schema.add_field(**field_kwargs)
             else:
                 schema = None
@@ -577,15 +672,17 @@ class MilvusConnector:
         except Exception as e:
             raise ValueError(f"Failed to list databases: {str(e)}")
 
-    async def use_database(self, db_name: str) -> bool:
-        """Switch to a different database.
+    async def use_database(self, db_name: str, session: Optional[Any] = None) -> bool:
+        """Switch to a different database for the active session without mutating other sessions.
 
         Args:
             db_name: Name of the database to use
+            session: Optional MCP session; defaults to the active ContextVar session
         """
         try:
-            # Create a new client with the specified database
-            self.client = MilvusClient(uri=self.uri, token=self.token, db_name=db_name)
+            self._get_or_create_client(db_name)
+            target_session = session if session is not None else _ACTIVE_SESSION.get()
+            self._set_session_db(target_session, db_name)
             return True
         except Exception as e:
             raise ValueError(f"Failed to switch database: {str(e)}")
@@ -610,7 +707,7 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[MilvusContext]:
     try:
         yield MilvusContext(connector)
     finally:
-        pass
+        connector.close()
 
 
 mcp = FastMCP(name="Milvus", lifespan=server_lifespan)
@@ -623,6 +720,7 @@ async def milvus_text_search(
     limit: int = 5,
     output_fields: Optional[list[str]] = None,
     drop_ratio: float = 0.2,
+    anns_field: str = "sparse",
     ctx: Context = None,
 ) -> str:
     """
@@ -634,16 +732,19 @@ async def milvus_text_search(
         limit: Maximum number of results to return
         output_fields: Fields to include in results
         drop_ratio: Proportion of low-frequency terms to ignore (0.0-1.0)
+        anns_field: Name of the sparse/BM25 vector field to search (default: "sparse")
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-        results = await connector.search_collection(
-            collection_name=collection_name,
-            query_text=query_text,
-            limit=limit,
-            output_fields=output_fields,
-            drop_ratio=drop_ratio,
-        )
+        with connector.session_context(ctx):
+            results = await connector.search_collection(
+                collection_name=collection_name,
+                query_text=query_text,
+                limit=limit,
+                output_fields=output_fields,
+                drop_ratio=drop_ratio,
+                anns_field=anns_field,
+            )
 
         output = (
             f"Search results for '{query_text}' in collection '{collection_name}':\n\n"
@@ -661,7 +762,8 @@ async def milvus_list_collections(ctx: Context) -> str:
     """List all collections in the database."""
     try:
         connector = ctx.request_context.lifespan_context.connector
-        collections = await connector.list_collections()
+        with connector.session_context(ctx):
+            collections = await connector.list_collections()
         return f"Collections in database:\n{', '.join(collections)}"
     except Exception as e:
         return f"Error: {str(e)}"
@@ -686,12 +788,13 @@ async def milvus_query(
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-        results = await connector.query_collection(
-            collection_name=collection_name,
-            filter_expr=filter_expr,
-            output_fields=output_fields,
-            limit=limit,
-        )
+        with connector.session_context(ctx):
+            results = await connector.query_collection(
+                collection_name=collection_name,
+                filter_expr=filter_expr,
+                output_fields=output_fields,
+                limit=limit,
+            )
 
         output = (
             f"Query results for '{filter_expr}' in collection '{collection_name}':\n\n"
@@ -733,17 +836,18 @@ async def milvus_vector_search(
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-        results = await connector.vector_search(
-            collection_name=collection_name,
-            vector=vector,
-            vector_field=vector_field,
-            limit=limit,
-            output_fields=output_fields,
-            metric_type=metric_type,
-            filter_expr=filter_expr,
-            radius=radius,
-            range_filter=range_filter,
-        )
+        with connector.session_context(ctx):
+            results = await connector.vector_search(
+                collection_name=collection_name,
+                vector=vector,
+                vector_field=vector_field,
+                limit=limit,
+                output_fields=output_fields,
+                metric_type=metric_type,
+                filter_expr=filter_expr,
+                radius=radius,
+                range_filter=range_filter,
+            )
 
         output = f"Vector search results for '{collection_name}':\n\n"
         for result in results:
@@ -789,21 +893,21 @@ async def milvus_hybrid_search(
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-
-        results = await connector.hybrid_search(
-            collection_name=collection_name,
-            query_text=query_text,
-            text_field=text_field,
-            vector=vector,
-            vector_field=vector_field,
-            limit=limit,
-            output_fields=output_fields,
-            filter_expr=filter_expr,
-            sparse_radius=sparse_radius,
-            sparse_range_filter=sparse_range_filter,
-            dense_radius=dense_radius,
-            dense_range_filter=dense_range_filter,
-        )
+        with connector.session_context(ctx):
+            results = await connector.hybrid_search(
+                collection_name=collection_name,
+                query_text=query_text,
+                text_field=text_field,
+                vector=vector,
+                vector_field=vector_field,
+                limit=limit,
+                output_fields=output_fields,
+                filter_expr=filter_expr,
+                sparse_radius=sparse_radius,
+                sparse_range_filter=sparse_range_filter,
+                dense_radius=dense_radius,
+                dense_range_filter=dense_range_filter,
+            )
 
         output = (
             f"Hybrid search results for text '{query_text}' in '{collection_name}':\n\n"
@@ -845,17 +949,18 @@ async def milvus_text_similarity_search(
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-        results = await connector.text_similarity_search(
-            collection_name=collection_name,
-            query_text=query_text,
-            anns_field=anns_field,
-            limit=limit,
-            output_fields=output_fields,
-            metric_type=metric_type,
-            filter_expr=filter_expr,
-            radius=radius,
-            range_filter=range_filter,
-        )
+        with connector.session_context(ctx):
+            results = await connector.text_similarity_search(
+                collection_name=collection_name,
+                query_text=query_text,
+                anns_field=anns_field,
+                limit=limit,
+                output_fields=output_fields,
+                metric_type=metric_type,
+                filter_expr=filter_expr,
+                radius=radius,
+                range_filter=range_filter,
+            )
 
         output = f"Text similarity search results for '{query_text}' in '{collection_name}':\n\n"
         for result in results:
@@ -889,9 +994,10 @@ async def milvus_create_collection(
         primary_field_name: name of the primary field, default to "id"; for quick setup and will be ignored if field_schema is provided
         vector_field_name: name of the vector field, default to "vector"; for quick setup and will be ignored if field_schema is provided
         metric_type: metric type, default to "COSINE"; for quick setup and will be ignored if field_schema is provided
-        field_schema: List of field schema, each element is a dictionary with the following keys:
-            - name: name of the field
-            - type: type of the field
+        field_schema: List of field schema, each element is a dictionary with keys such as:
+            - field_name (or name): name of the field
+            - datatype (or type): DataType name (e.g. "INT64", "VARCHAR", "FLOAT_VECTOR")
+            - dim (or dimension): vector dimension for vector fields
         index_params: Optional list of index parameters, each element is a dictionary with the following keys:
             - field_name: name of the field to index
             - index_type: index type
@@ -900,17 +1006,18 @@ async def milvus_create_collection(
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-        success = await connector.create_collection(
-            collection_name=collection_name,
-            auto_id=auto_id,
-            dimension=dimension,
-            primary_field_name=primary_field_name,
-            vector_field_name=vector_field_name,
-            metric_type=metric_type,
-            field_schema=field_schema,
-            index_params=index_params,
-            **(other_kwargs if other_kwargs is not None else {})
-        )
+        with connector.session_context(ctx):
+            await connector.create_collection(
+                collection_name=collection_name,
+                auto_id=auto_id,
+                dimension=dimension,
+                primary_field_name=primary_field_name,
+                vector_field_name=vector_field_name,
+                metric_type=metric_type,
+                field_schema=field_schema,
+                index_params=index_params,
+                **(other_kwargs if other_kwargs is not None else {})
+            )
 
         return f"Collection '{collection_name}' created successfully"
     except Exception as e:
@@ -930,7 +1037,8 @@ async def milvus_insert_data(
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-        result = await connector.insert_data(collection_name=collection_name, data=data)
+        with connector.session_context(ctx):
+            result = await connector.insert_data(collection_name=collection_name, data=data)
 
         return f"Data inserted into collection '{collection_name}' with result: {str(result)}"
     except Exception as e:
@@ -950,9 +1058,10 @@ async def milvus_delete_entities(
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-        result = await connector.delete_entities(
-            collection_name=collection_name, filter_expr=filter_expr
-        )
+        with connector.session_context(ctx):
+            result = await connector.delete_entities(
+                collection_name=collection_name, filter_expr=filter_expr
+            )
 
         return f"Entities deleted from collection '{collection_name}' with result: {str(result)}"
     except Exception as e:
@@ -972,9 +1081,10 @@ async def milvus_load_collection(
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-        success = await connector.load_collection(
-            collection_name=collection_name, replica_number=replica_number
-        )
+        with connector.session_context(ctx):
+            await connector.load_collection(
+                collection_name=collection_name, replica_number=replica_number
+            )
 
         return f"Collection '{collection_name}' loaded successfully with {replica_number} replica(s)"
     except Exception as e:
@@ -991,7 +1101,8 @@ async def milvus_release_collection(collection_name: str, ctx: Context = None) -
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-        success = await connector.release_collection(collection_name=collection_name)
+        with connector.session_context(ctx):
+            await connector.release_collection(collection_name=collection_name)
 
         return f"Collection '{collection_name}' released successfully"
     except Exception as e:
@@ -1003,7 +1114,8 @@ async def milvus_list_databases(ctx: Context = None) -> str:
     """List all databases in the Milvus instance."""
     try:
         connector = ctx.request_context.lifespan_context.connector
-        databases = await connector.list_databases()
+        with connector.session_context(ctx):
+            databases = await connector.list_databases()
         return f"Databases in Milvus instance:\n{', '.join(databases)}"
     except Exception as e:
         return f"Error: {str(e)}"
@@ -1019,7 +1131,8 @@ async def milvus_use_database(db_name: str, ctx: Context = None) -> str:
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-        success = await connector.use_database(db_name)
+        with connector.session_context(ctx):
+            await connector.use_database(db_name)
 
         return f"Switched to database '{db_name}' successfully"
     except Exception as e:
@@ -1036,14 +1149,15 @@ async def milvus_get_collection_info(collection_name: str, ctx: Context = None) 
     """
     try:
         connector = ctx.request_context.lifespan_context.connector
-        collection_info = await connector.get_collection_info(collection_name)
+        with connector.session_context(ctx):
+            collection_info = await connector.get_collection_info(collection_name)
         info_str = json.dumps(collection_info, indent=2, default=list)
         return f"Collection information:\n{info_str}"
     except Exception as e:
         return f"Error: {str(e)}"
 
 
-def parse_arguments():
+def parse_arguments(argv: Optional[list[str]] = None):
     parser = argparse.ArgumentParser(description="Milvus MCP Server")
     parser.add_argument(
         "--milvus-uri",
@@ -1070,9 +1184,15 @@ def parse_arguments():
         help="Run in stateless mode (no session persistence, for Streamable HTTP only)"
     )
     parser.add_argument(
+        "--host",
+        type=str,
+        default=os.environ.get("MCP_HOST", "localhost"),
+        help="Host address for SSE/Streamable HTTP server (default: MCP_HOST or localhost)",
+    )
+    parser.add_argument(
         "--port", type=int, default=8000, help="Port number for SSE/Streamable HTTP server"
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main():
@@ -1086,11 +1206,11 @@ def main():
     }
     if args.sse:
         mcp.settings.port = args.port
-        mcp.settings.host = "localhost"
+        mcp.settings.host = args.host
         mcp.run(transport="sse")
     elif args.streamable_http:
         mcp.settings.port = args.port
-        mcp.settings.host = "localhost"
+        mcp.settings.host = args.host
         if args.stateless:
             mcp.settings.stateless_http = True
             mcp.settings.json_response = True
